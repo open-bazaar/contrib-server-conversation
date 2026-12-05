@@ -56,9 +56,65 @@ HITS = 20
 # scrolled further, the half of a window around the last one shown
 SHOWN = 50
 FURTHER = 25
+# bounded lookaround for merging a multi-bot group timeline without scanning
+# full histories: small overlap per source covers cross-bot timestamp skew in
+# one parallel round in the common case, capped at a few catch-up rounds
+GROUP_OVERLAP = 15
+GROUP_AROUND_OVERLAP = 10
+GROUP_MAX_EXTRA_ROUNDS = 4
 # what the list keeps across pages: the agent chosen, the tab, and a search
 LISTED = ("agent", "tab", "q", "in", "from", "when", "sort")
 _REMINDERS = TypeAdapter(tuple[Reminder, ...])
+
+
+@dataclass(slots=True)
+class _SourceWindow:
+    source: Source
+    entries: list[Entry]
+    has_before: bool
+    has_after: bool
+    expandable: bool
+
+
+def _observed_skew_ms(windows: Sequence[_SourceWindow]) -> int:
+    bounds: dict[tuple[str, str], tuple[int, int]] = {}
+    skew = 0
+    for window in windows:
+        for entry in window.entries:
+            if entry.provider_message_id is None:
+                continue
+            key = (entry.provider_message_id, entry.edit_version or "")
+            seen = bounds.get(key)
+            if seen is None:
+                bounds[key] = (entry.at_ms, entry.at_ms)
+            else:
+                low = min(seen[0], entry.at_ms)
+                high = max(seen[1], entry.at_ms)
+                bounds[key] = (low, high)
+                skew = max(skew, high - low)
+    return skew
+
+
+def _slice_bounds(
+    messages: Sequence[groups.Said],
+    position: tuple[int, str, str] | None,
+    side: Literal["before", "after", "around"],
+    limit: int,
+) -> tuple[int, int]:
+    end = len(messages)
+    if position is None:
+        start = max(0, end - limit)
+    elif side == "before":
+        end = sum(groups.position(message) < position for message in messages)
+        start = max(0, end - limit)
+    elif side == "after":
+        start = sum(groups.position(message) <= position for message in messages)
+        end = min(end, start + limit)
+    else:
+        count = sum(groups.position(message) < position for message in messages)
+        start = max(0, min(count - limit // 2, end - limit))
+        end = min(end, start + limit)
+    return start, end
 
 
 def size(count: int) -> str:
@@ -676,7 +732,53 @@ class Views:
         side: Literal["before", "after", "around"] = "around",
         limit: int = SHOWN,
     ) -> History:
-        async def read(source: Source) -> tuple[Source, History] | None:
+        if len(sources) == 1:
+            source = sources[0]
+            if self._reader.away(source.agent) is not None:
+                return History(messages=(), has_before=False, has_after=False)
+            try:
+                if source.conversation.review == "pending":
+                    history = History.model_validate(
+                        await self._reader.call(
+                            source.agent,
+                            "history",
+                            source.conversation.thread_id,
+                            limit=1,
+                        )
+                    )
+                    messages = groups.messages(
+                        [(source, entry) for entry in history.messages],
+                        agents,
+                        sources,
+                        grouped=True,
+                    )
+                    start, end = _slice_bounds(messages, position, side, limit)
+                    return History(
+                        messages=tuple(messages[start:end]),
+                        has_before=start > 0,
+                        has_after=end < len(messages),
+                    )
+                history = History.model_validate(
+                    await self._reader.call(
+                        source.agent,
+                        "timeline",
+                        source.conversation.thread_id,
+                        position=position,
+                        side=side,
+                        limit=limit,
+                    )
+                )
+            except RemoteError, TimeoutError:
+                return History(messages=(), has_before=False, has_after=False)
+            messages = groups.messages(
+                [(source, entry) for entry in history.messages],
+                agents,
+                sources,
+                grouped=True,
+            )
+            return history.model_copy(update={"messages": tuple(messages)})
+
+        async def read_initial(source: Source) -> _SourceWindow | None:
             if self._reader.away(source.agent) is not None:
                 return None
             try:
@@ -689,84 +791,177 @@ class Views:
                             limit=1,
                         )
                     )
-                    return source, history
-                if len(sources) == 1:
-                    return source, History.model_validate(
-                        await self._reader.call(
-                            source.agent,
-                            "timeline",
-                            source.conversation.thread_id,
-                            position=position,
-                            side=side,
-                            limit=limit,
-                        )
+                    return _SourceWindow(
+                        source=source,
+                        entries=list(history.messages),
+                        has_before=False,
+                        has_after=False,
+                        expandable=False,
                     )
-                entries: list[Entry] = []
-                boundary = None
-                while True:
-                    history = History.model_validate(
-                        await self._reader.call(
-                            source.agent,
-                            "timeline",
-                            source.conversation.thread_id,
-                            position=boundary,
-                            side="before",
-                            limit=SHOWN,
-                        )
+                if position is None:
+                    q_pos, q_side, q_limit = None, "before", limit + GROUP_OVERLAP
+                elif side in ("before", "after"):
+                    q_pos, q_side, q_limit = (
+                        position,
+                        "around",
+                        2 * (limit + GROUP_AROUND_OVERLAP),
                     )
-                    entries.extend(history.messages)
-                    if not history.has_before:
-                        return source, History(
-                            messages=tuple(entries), has_before=False, has_after=False
-                        )
-                    boundary = groups.position(history.messages[0])
+                else:
+                    q_pos, q_side, q_limit = (
+                        position,
+                        "around",
+                        limit + 2 * GROUP_AROUND_OVERLAP,
+                    )
+                history = History.model_validate(
+                    await self._reader.call(
+                        source.agent,
+                        "timeline",
+                        source.conversation.thread_id,
+                        position=q_pos,
+                        side=q_side,
+                        limit=q_limit,
+                    )
+                )
             except RemoteError, TimeoutError:
                 return None
+            return _SourceWindow(
+                source=source,
+                entries=list(history.messages),
+                has_before=history.has_before,
+                has_after=history.has_after,
+                expandable=True,
+            )
 
-        # Copies of one provider message can have different observation times.
-        # Establish its representative over the source histories before slicing:
-        # discarding copies from limited windows loses both paging boundaries
-        # and duplicates that cross a later page.
-        answers = [
-            answer
-            for answer in await asyncio.gather(*(read(source) for source in sources))
-            if answer is not None
+        async def expand(
+            window: _SourceWindow, direction: Literal["before", "after"]
+        ) -> None:
+            boundary = groups.position(
+                window.entries[0] if direction == "before" else window.entries[-1]
+            )
+            try:
+                more = History.model_validate(
+                    await self._reader.call(
+                        window.source.agent,
+                        "timeline",
+                        window.source.conversation.thread_id,
+                        position=boundary,
+                        side=direction,
+                        limit=SHOWN,
+                    )
+                )
+            except RemoteError, TimeoutError:
+                if direction == "before":
+                    window.has_before = False
+                else:
+                    window.has_after = False
+                return
+            if direction == "before":
+                if more.messages:
+                    window.entries = list(more.messages) + window.entries
+                    window.has_before = more.has_before
+                else:
+                    window.has_before = False
+            elif more.messages:
+                window.entries.extend(more.messages)
+                window.has_after = more.has_after
+            else:
+                window.has_after = False
+
+        windows = [
+            window
+            for window in await asyncio.gather(
+                *(read_initial(source) for source in sources)
+            )
+            if window is not None
         ]
-        messages = groups.messages(
-            [
-                (source, entry)
-                for source, history in answers
-                for entry in history.messages
-            ],
-            agents,
-            sources,
-            grouped=True,
-        )
-        # With one readable source there are no cross-source copies to resolve;
-        # retain the node's bounded page and its before/after flags.
-        if (
-            len(sources) == 1
-            and answers
-            and sources[0].conversation.review != "pending"
-        ):
-            return answers[0][1].model_copy(update={"messages": tuple(messages)})
-        end = len(messages)
-        if position is None:
-            start = max(0, end - limit)
-        elif side == "before":
-            end = sum(groups.position(message) < position for message in messages)
-            start = max(0, end - limit)
-        elif side == "after":
-            start = sum(groups.position(message) <= position for message in messages)
-            end = min(end, start + limit)
-        else:
-            count = sum(groups.position(message) < position for message in messages)
-            start = max(0, min(count - limit // 2, end - limit))
-            end = min(end, start + limit)
+        want_before = position is None or side in ("before", "around")
+        want_after = position is not None and side in ("after", "around")
+
+        messages: list[groups.Said] = []
+        start, end = 0, 0
+        for round_index in range(GROUP_MAX_EXTRA_ROUNDS + 1):
+            messages = groups.messages(
+                [
+                    (window.source, entry)
+                    for window in windows
+                    for entry in window.entries
+                ],
+                agents,
+                sources,
+                grouped=True,
+            )
+            start, end = _slice_bounds(messages, position, side, limit)
+            if round_index == GROUP_MAX_EXTRA_ROUNDS or not windows:
+                break
+            have = end - start
+            cut_low = groups.position(messages[start]) if start < end else None
+            cut_high = groups.position(messages[end - 1]) if start < end else None
+            skew_ms = _observed_skew_ms(windows)
+            expansions: list[tuple[_SourceWindow, Literal["before", "after"]]] = []
+            for window in windows:
+                if not window.expandable or not window.entries:
+                    continue
+                if window.has_before:
+                    oldest = groups.position(window.entries[0])
+                    if (
+                        want_before
+                        and (
+                            have < limit
+                            or (
+                                cut_low is not None
+                                and (
+                                    oldest >= cut_low
+                                    or (
+                                        skew_ms > 0
+                                        and window.entries[0].at_ms
+                                        > cut_low[0] - skew_ms
+                                    )
+                                )
+                            )
+                        )
+                    ) or (
+                        not want_before
+                        and position is not None
+                        and skew_ms > 0
+                        and window.entries[0].at_ms > position[0] - skew_ms
+                    ):
+                        expansions.append((window, "before"))
+                if window.has_after:
+                    newest = groups.position(window.entries[-1])
+                    if (
+                        want_after
+                        and (
+                            have < limit
+                            or (
+                                cut_high is not None
+                                and (
+                                    newest <= cut_high
+                                    or (
+                                        skew_ms > 0
+                                        and window.entries[-1].at_ms
+                                        < cut_high[0] + skew_ms
+                                    )
+                                )
+                            )
+                        )
+                    ) or (
+                        not want_after
+                        and position is not None
+                        and skew_ms > 0
+                        and window.entries[-1].at_ms < position[0] + skew_ms
+                    ):
+                        expansions.append((window, "after"))
+            if not expansions:
+                break
+            await asyncio.gather(
+                *(expand(window, direction) for window, direction in expansions)
+            )
+
         return History(
             messages=tuple(messages[start:end]),
-            has_before=start > 0,
-            has_after=end < len(messages),
+            has_before=start > 0 or any(window.has_before for window in windows),
+            has_after=end < len(messages)
+            or any(window.has_after for window in windows),
         )
 
     async def _open(
