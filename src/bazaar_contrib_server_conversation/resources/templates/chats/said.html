@@ -19,7 +19,7 @@
     {% if found and found.calls.total %}<a class="receipt" href="/agents/{{ ref(message.agent_id) }}?tab=log&turn={{ found.turn_id | urlencode }}" target="_top">{{ m.icon("terminal") }}<span>{{ m.receipt(found) }}</span>{{ m.icon("chevron-right") }}</a>{% endif %}
     {% for item in message.attachments %}
     {% if item.attachment_id and item.state == "ready" and (item.media_type or "").startswith("image/") %}
-    <figure class="shot"><img src="/ui/chats/files/{{ ref(message.agent_id) }}/{{ item.attachment_id | urlencode }}?s={{ signature(message.agent_id, item.attachment_id) }}" alt="{{ item.name }}" loading="lazy"><figcaption><span>{{ m.icon("image") }}{{ item.name }}</span>{% if item.size_bytes is not none %}<span>{{ item.size_bytes | size }}</span>{% endif %}</figcaption></figure>
+    <figure class="shot"><img src="/ui/chats/files/{{ ref(message.agent_id) }}/{{ item.attachment_id | urlencode }}?s={{ signature(message.agent_id, item.attachment_id) }}" alt="{{ item.name }}"><figcaption><span>{{ m.icon("image") }}{{ item.name }}</span>{% if item.size_bytes is not none %}<span>{{ item.size_bytes | size }}</span>{% endif %}</figcaption></figure>
     {% else %}
     <div class="file">{{ m.icon("file") }}<span>{{ item.name }}</span>{% if item.size_bytes is not none %}<small>{{ item.size_bytes | size }}</small>{% endif %}</div>
     {% endif %}
